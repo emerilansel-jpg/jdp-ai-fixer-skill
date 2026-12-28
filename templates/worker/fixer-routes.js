@@ -18,7 +18,7 @@
 
 import { Hono } from 'hono';
 
-import { nowIso, run } from './db.js';
+import { first, nowIso, run } from './db.js';
 import { callLlm, getLlmConfig } from './llm.js';
 import {
   addSystemMessage,
@@ -38,6 +38,28 @@ import {
 import { readJson, ValidationError } from './validate.js';
 
 export const fixerRouter = new Hono();
+
+/**
+ * Maximum fix attempts before escalation. Reads `ai_max_attempts` from
+ * `platform_settings` (written by ai-settings-routes.js, clamped 1..10);
+ * falls back to MAX_FIX_ATTEMPTS when unset or unreadable.
+ */
+export async function resolveMaxAttempts(env) {
+  try {
+    const row = await first(
+      env.DB,
+      `SELECT value FROM platform_settings
+        WHERE key IN ('ai_max_attempts', 'ai_fixer_max_attempts')
+        ORDER BY CASE key WHEN 'ai_max_attempts' THEN 0 ELSE 1 END
+        LIMIT 1`
+    );
+    const parsed = Number.parseInt(String(row?.value ?? ''), 10);
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 10) return parsed;
+  } catch {
+    /* fall back to default */
+  }
+  return MAX_FIX_ATTEMPTS;
+}
 
 function constantTimeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -311,6 +333,7 @@ fixerRouter.post('/result', async (c) => {
 
   const reason = errorText || summary || (status === 'no_change' ? 'Tidak ada perubahan yang diperlukan.' : 'Perbaikan gagal.');
   const attempts = Number(ticket.fix_attempts ?? 0);
+  const maxAttempts = await resolveMaxAttempts(c.env);
 
   // Already escalated: ignore repeated failure callbacks (no duplicate emails
   // or system messages; the manager handles it from here).
@@ -326,8 +349,8 @@ fixerRouter.post('/result', async (c) => {
 
   // Attempts exhausted -> escalate to the platform manager (status `eskalasi`),
   // notify all active platform admins and the reporter.
-  if (attempts >= MAX_FIX_ATTEMPTS) {
-    await escalateTicket(c.env, db, ticket, { reason, summary });
+  if (attempts >= maxAttempts) {
+    await escalateTicket(c.env, db, ticket, { reason, summary, maxAttempts });
     const fresh = await getTicket(db, ticket.id);
     return c.json({ ok: true, ticket: publicTicket(fresh), escalated: true });
   }
@@ -346,7 +369,7 @@ fixerRouter.post('/result', async (c) => {
     now,
     ticket.id
   );
-  const retryMessage = retryReporterMessage(nextAttempt);
+  const retryMessage = retryReporterMessage(nextAttempt, maxAttempts);
   await addSystemMessage(
     db,
     ticket,
@@ -373,7 +396,7 @@ fixerRouter.post('/result', async (c) => {
     ticket: updated,
     statusLabel: ticketStatusLabel(TICKET_STATUSES.ANTRI),
     message: `${reason} (${retryMessage})`,
-    subject: `Perbaikan gagal, dicoba lagi (${nextAttempt}/${MAX_FIX_ATTEMPTS}): ${ticket.title || ticket.id}`,
+    subject: `Perbaikan gagal, dicoba lagi (${nextAttempt}/${maxAttempts}): ${ticket.title || ticket.id}`,
   });
   const dispatch = await dispatchFixer(c.env, updated, { attempt: nextAttempt });
   const fresh = await getTicket(db, ticket.id);

@@ -62,9 +62,14 @@ export const ESCALATION_SYSTEM_MESSAGE = `AI tidak bisa memperbaiki setelah ${MA
 export const ESCALATION_REPORTER_MESSAGE =
   'Laporan bug Anda belum bisa diperbaiki otomatis dan sudah diteruskan ke manager. Kami akan kabari hasilnya lewat email.';
 
+/** System-message wording for the escalation, honouring a custom attempt cap. */
+export function escalationSystemMessage(maxAttempts = MAX_FIX_ATTEMPTS) {
+  return `AI tidak bisa memperbaiki setelah ${maxAttempts} percobaan. Diteruskan ke manager.`;
+}
+
 /** Reporter-facing wording when the fixer fails before the last attempt. */
-export function retryReporterMessage(attempt) {
-  return `Perbaikan otomatis belum berhasil, dicoba lagi (percobaan ${attempt} dari ${MAX_FIX_ATTEMPTS}).`;
+export function retryReporterMessage(attempt, maxAttempts = MAX_FIX_ATTEMPTS) {
+  return `Perbaikan otomatis belum berhasil, dicoba lagi (percobaan ${attempt} dari ${maxAttempts}).`;
 }
 
 /** Confirmation wording shown after a ticket is created (chat + compose sheet). */
@@ -383,7 +388,7 @@ export async function createTicket(env, db, {
  * exhausted its attempts: status `eskalasi`, system message, reporter
  * in-app + email notice, and an email to every active platform admin.
  */
-export async function escalateTicket(env, db, ticket, { reason = null, summary = null } = {}) {
+export async function escalateTicket(env, db, ticket, { reason = null, summary = null, maxAttempts = MAX_FIX_ATTEMPTS } = {}) {
   const now = nowIso();
   if (summary !== null && summary !== undefined) {
     await run(
@@ -405,7 +410,8 @@ export async function escalateTicket(env, db, ticket, { reason = null, summary =
       ticket.id
     );
   }
-  await addSystemMessage(db, ticket, ESCALATION_SYSTEM_MESSAGE);
+  const systemMessage = escalationSystemMessage(maxAttempts);
+  await addSystemMessage(db, ticket, systemMessage);
 
   const updated = {
     ...ticket,
@@ -427,7 +433,7 @@ export async function escalateTicket(env, db, ticket, { reason = null, summary =
   await emailPlatformAdmins(env, db, {
     ticket: updated,
     statusLabel: ticketStatusLabel(TICKET_STATUSES.ESKALASI),
-    message: reason || ESCALATION_SYSTEM_MESSAGE,
+    message: reason || systemMessage,
     subject: `Tiket eskalasi: ${updated.title || updated.id}`,
   });
 

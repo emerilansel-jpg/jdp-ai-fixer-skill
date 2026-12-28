@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Platform — Admin &amp; Developer (referensi)</title>
+    <link rel="stylesheet" href="./platform.css" />
+  </head>
+  <body>
+    <!-- Two-view reference console.
+         - View switcher: Admin / Developer / Owner / Crew
+         - Admin view: Tiket, Organisasi (read-only AI status strip, email follow-ups)
+         - Developer view: AI & Fixer, Chat, Logs, Credentials
+         Shared layout: desktop left sidebar (>=768px), mobile bottom tab bar (<768px).
+         Deep links: #admin/tiket, #admin/organisasi, #developer/ai,
+                     #developer/chat, #developer/logs, #developer/credentials. -->
+    <div id="platform-root"></div>
+    <script type="module" src="./platform.js"></script>
+  </body>
+</html>

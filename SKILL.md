@@ -77,6 +77,93 @@ feature ──► menunggu_approval ──(admin approve)──► antri        
                                                 eskalasi  (admins emailed; admin can re-dispatch)
 ```
 
+### Auto-fix sendiri (no manual trigger)
+
+"Auto fix sendiri" is the default path for every bug ticket and every
+admin/developer job. Nobody has to click a trigger and nobody has to approve an
+admin/developer job:
+
+```
+reporter / in-app chat "Lapor Bug"            platform admin chat "Minta Fitur"
+        │                                              │
+        ▼                                              ▼
+POST /api/tickets (createTicket)             POST /api/platform/developer/jobs
+        │                                              │ (dedupe 15 min)
+        ├─ type=bug  ──► status antri, fix_attempts=1  │
+        └─ type=feature + active admin reporter ──► antri (auto-approve)
+                                                       │
+                                                       ▼
+                                         dispatchFixer → repository_dispatch (ai-fixer)
+                                                       │
+                                                       ▼
+                              GitHub Actions ai-fixer.yml → scripts/ai-fixer.mjs
+                                                       │
+                              check_cmd + test_cmd gate → edit loop → commit branch
+                                                       │
+                                  tests pass? ──yes──► deploy_cmd → push main
+                                       │no                     │
+                                       ▼                       ▼
+                              POST /api/fixer/result (failed)  (deployed)
+                                       │                       │
+                                       ▼                       ▼
+                          fix_attempts < N? ──yes──► antri    menunggu_verifikasi
+                                       │        (re-dispatch)   │
+                                       └──no──► eskalasi        ▼
+                                                + email admins  reporter verifies → selesai
+```
+
+| Step | Who does it | Where |
+| ---- | ----------- | ----- |
+| Bug ticket created | `createTicket` sets status `antri`, `fix_attempts=1`, and calls `dispatchFixer` | `templates/worker/tickets.js` |
+| Feature ticket created | `menunggu_approval`, **except** when the reporter is an active platform admin → auto-approve + dispatch | `templates/worker/tickets.js` |
+| Developer chat job | `POST /jobs` creates the ticket as an admin reporter, auto-dispatches (no approval), dedupes similar instructions for 15 minutes | `templates/worker/developer-routes.js` |
+| In-app "Lapor Bug" / "Minta Fitur" | `asisten-chat.js` posts to `/api/tickets`; bugs auto-dispatch, features auto-approve for admins | `templates/frontend/asisten-chat.js` |
+| Runner gate + deploy | `check_cmd` + `test_cmd` after every change; `deploy_cmd` only when tests pass; reports `deployed` | `templates/scripts/ai-fixer.mjs`, `.github/workflows/ai-fixer.yml` |
+| Success | `/result deployed` → `menunggu_verifikasi`, reporter notified | `templates/worker/fixer-routes.js` |
+| Failure retry | `/result failed` increments `fix_attempts`, re-dispatches while `< ai_max_attempts` (default 3, setting clamped 1–10) | `templates/worker/fixer-routes.js`, `tickets.js` |
+| Escalation | After N attempts → `eskalasi`, system message, all active platform admins emailed | `tickets.js` (`escalateTicket`) |
+| Guards | Stale attempts (409 `stale`), duplicate dispatch (409 unless `force`), terminal statuses never reset | `fixer-routes.js`, `fixer-dispatch.js` |
+
+`ai_max_attempts` is stored in `platform_settings` and read by
+`resolveMaxAttempts()` in `fixer-routes.js` (falls back to `MAX_FIX_ATTEMPTS`
+in `tickets.js`).
+
+---
+
+## Dua view: Admin & Developer
+
+`templates/admin/platform.html` + `platform.css` + `platform.js` is a reference
+console with **two distinct views** plus placeholders for Owner and Crew, a
+view switcher, and one shared responsive layout.
+
+| | Admin view | Developer view |
+| - | ---------- | -------------- |
+| Purpose | Business / operations | Technical control room |
+| Tabs | **Tiket**, **Organisasi** | **AI & Fixer**, **Chat**, **Logs**, **Credentials** |
+| Tickets | List, detail, messages, **email follow-ups**, approve/reject/dispatch | Job creation via chat |
+| AI status | Read-only status strip (`GET /api/platform/ai-status`) | Editable settings (`GET/PUT /api/platform/settings/ai`) |
+| Chat | — | Developer assistant + action cards **"Jalankan Fix"** / **"Jalankan Upgrade Feature"** |
+| Logs | — | Sub-tabs: **Fixer / Actions**, **Audit**, **Tiket & Email**, **Chat & Error** |
+| Credentials | — | Masked list + **Reveal** / **Sembunyikan** / **Salin** (audited) |
+| Access | `requirePlatformAdmin` | `requirePlatformAdmin` |
+
+**Shared layout.** `.view-layout` is a grid: desktop (≥768px) shows a left
+sidebar (`.view-nav` with `.view-nav__item`); mobile (<768px) turns the same nav
+into a fixed bottom tab bar. `.view-content` is the scrollable main area. The
+view switcher (`Admin / Developer / Owner / Crew`) is in the page header; the
+Admin and Developer views each render their own tab row.
+
+**Deep links.** `#admin/tiket`, `#admin/organisasi`, `#developer/ai`,
+`#developer/chat`, `#developer/logs`, `#developer/credentials` (plus
+`#owner/...`, `#crew/...` placeholders). The developer job ticket sets
+`pageUrl` to `/platform#developer`.
+
+**Backing routes.** `templates/worker/platform-tickets-routes.js` (mounted at
+`/api/platform`, behind `requirePlatformAdmin`) provides `GET /tickets`,
+`GET /tickets/:id` (ticket + messages + emails), `POST /tickets/:id/approve`,
+`POST /tickets/:id/reject`, `POST /tickets/:id/dispatch`,
+`GET /ai-status` (read-only) and `GET /organizations`.
+
 ---
 
 ## Developer view (platform admin console)
@@ -241,8 +328,25 @@ templates/
   admin/
     ai-settings.js                         ← admin panel module (settings + ticket list)
     ai-settings.html                       ← standalone demo shell
+    platform.html                          ← two-view console shell (Admin + Developer)
+    platform.css                           ← .view-layout / .view-nav / .view-content + .ai-*
+    platform.js                            ← view switcher, Admin view, Developer view
   frontend/
     asisten-chat.js                        ← floating assistant widget
+```
+
+Also new in `templates/worker/`:
+
+```
+    platform-tickets-routes.js             ← /api/platform/{tickets,ai-status,organizations}
+```
+
+Mount it next to the other platform routers:
+
+```js
+import { platformTicketsRouter } from './platform-tickets-routes.js';
+app.route('/api/platform', platformTicketsRouter);
+app.route('/api/platform/developer', developerRouter);
 ```
 
 ---

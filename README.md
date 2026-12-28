@@ -26,6 +26,64 @@ It bundles four things that work together:
 Read [`SKILL.md`](./SKILL.md) for the full skill description, architecture
 diagram, security model and install checklist.
 
+## Auto-fix sendiri (no manual trigger)
+
+Bugs and admin/developer jobs are fixed end-to-end without anyone pressing a
+trigger or approving:
+
+```
+in-app "Lapor Bug" / POST /api/tickets   ──►  antri (fix_attempts=1)
+admin chat "Minta Fitur" / POST /jobs    ──►  antri (auto-approved, dedupe 15 min)
+                                              │
+                                              ▼
+                     dispatchFixer ──► GitHub repository_dispatch (ai-fixer)
+                                              │
+                                              ▼
+                     Actions ai-fixer.yml ──► check_cmd + test_cmd gate
+                                              │
+                              tests pass ──► deploy_cmd + push main
+                                              │
+                                              ▼
+                     POST /api/fixer/result deployed ──► menunggu_verifikasi
+                     POST /api/fixer/result failed   ──► retry (< ai_max_attempts)
+                                              │
+                                   N attempts exhausted ──► eskalasi + email admins
+```
+
+- Bugs: `createTicket` sets status `antri` and calls `dispatchFixer` immediately.
+- Features: `menunggu_approval`, unless the reporter is an active platform admin
+  → auto-approved and dispatched (same as bugs).
+- Developer chat jobs: `POST /api/platform/developer/jobs` creates an admin
+  ticket and dispatches without manual approval; similar instructions are
+  deduped for 15 minutes.
+- In-app chat: **Lapor Bug** and **Minta Fitur** call `/api/tickets` (2-step
+  confirmation card; mutations never execute inline).
+- Retry limit: `ai_max_attempts` (default 3, clamp 1–10) read by
+  `resolveMaxAttempts()` in `fixer-routes.js`.
+- Guards: stale attempts return 409 `{stale:true}`; duplicate manual dispatch is
+  409-guarded unless `force`; terminal statuses are never reset.
+
+## Dua view: Admin & Developer
+
+`templates/admin/platform.html` (with `platform.css` + `platform.js`) is a
+reference console with two distinct views, a view switcher (Admin / Developer /
+Owner / Crew) and one shared responsive layout.
+
+| | Admin view | Developer view |
+| - | ---------- | -------------- |
+| Tabs | Tiket, Organisasi | AI & Fixer, Chat, Logs, Credentials |
+| Focus | Operations: ticket list/detail, messages, **email follow-ups**, approve/reject/dispatch, organizations | Technical: fixer/LLM settings, developer chat + **Jalankan Fix / Jalankan Upgrade Feature** cards, logs (Fixer/Actions, Audit, Tiket & Email, Chat & Error), credentials with **Reveal / Sembunyikan / Salin** |
+| AI status | Read-only strip from `GET /api/platform/ai-status` | Editable via `GET/PUT /api/platform/settings/ai` |
+
+Shared layout: `.view-layout` = desktop left sidebar (≥768px, `.view-nav` /
+`.view-nav__item`) or mobile bottom tab bar (<768px); `.view-content` is the
+main area. Deep links: `#admin/tiket`, `#admin/organisasi`, `#developer/ai`,
+`#developer/chat`, `#developer/logs`, `#developer/credentials`.
+
+Backing routes live in `templates/worker/platform-tickets-routes.js`
+(`/api/platform/{tickets,tickets/:id,tickets/:id/approve,tickets/:id/reject,tickets/:id/dispatch,ai-status,organizations}`)
+and `templates/worker/developer-routes.js` (`/api/platform/developer/*`).
+
 ## Quick start
 
 ```bash
@@ -44,6 +102,9 @@ templates/worker/*.js                          -> src/lib/ (or wherever your Wor
 templates/worker/migrations/0001_tickets.sql   -> migrations/0001_tickets.sql
 templates/worker/migrations/0002_developer_view.sql -> migrations/0002_developer_view.sql
 templates/admin/ai-settings.js                 -> public/platform-ai.js (or your admin console)
+templates/admin/platform.html                  -> public/platform.html
+templates/admin/platform.css                   -> public/platform.css
+templates/admin/platform.js                    -> public/platform.js
 templates/frontend/asisten-chat.js             -> public/modules/asisten-chat.js
 ```
 
@@ -114,6 +175,7 @@ node --check templates/scripts/lib/fixer-runner-policy.mjs
 node --check templates/scripts/lib/fixer-cache-bump.mjs
 node --check templates/frontend/asisten-chat.js
 node --check templates/admin/ai-settings.js
+node --check templates/admin/platform.js
 node --check templates/worker/*.js
 ```
 
