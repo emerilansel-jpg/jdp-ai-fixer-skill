@@ -1,0 +1,25 @@
+{
+  "api_url": "https://your-app.example.com",
+  "base_branch": "main",
+
+  "app_name": "Your App",
+  "app_stack": "Cloudflare Worker (Hono) + static PWA in public/ + D1 database",
+
+  "check_cmd": "npm run check",
+  "test_cmd": "npm test",
+  "cache_bump_cmd": "",
+  "migrate_cmd": "",
+  "deploy_cmd": "npx wrangler deploy",
+
+  "allowed_paths": "src/,public/,test/,migrations/",
+  "protected_paths": "public/vendor/",
+  "allow_workflow_edits": false,
+  "allow_migrations_for_bugs": false,
+
+  "cache_public_dir": "public",
+  "cache_test_dir": "test",
+  "cache_sw_file": "sw.js",
+  "cache_prefix": "your-app-shell-v",
+  "cache_module_dir": "modules",
+  "cache_entry_prefix": "/app/"
+}

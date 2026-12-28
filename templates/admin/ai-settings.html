@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Admin — AI &amp; Tiket (referensi)</title>
+    <style>
+      :root {
+        --color-primary: #2563eb;
+        --color-primary-dark: #1d4ed8;
+        --color-surface: #ffffff;
+        --color-surface-sunken: #f6f7f9;
+        --color-border: #e2e5ea;
+        --color-border-strong: #b9c0cb;
+        --color-text-primary: #1a1a1a;
+        --color-text-secondary: #55504d;
+        --color-text-muted: #7d7672;
+        --color-success: #0f6b3e;
+        --color-success-soft: #e7f4ec;
+        --color-warning: #8a4b00;
+        --color-warning-soft: #fdf3e2;
+        --color-danger: #b8000e;
+        --color-danger-soft: #fdecea;
+        --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        background: var(--color-surface-sunken);
+        color: var(--color-text-primary);
+        font-family: var(--font-sans);
+        font-size: 16px;
+        line-height: 1.5;
+      }
+      .ai-page { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; display: flex; flex-direction: column; gap: 12px; }
+      .ai-page__title { margin: 0 0 4px; font-size: 22px; }
+      .ai-section__title { margin: 16px 0 4px; font-size: 16px; color: var(--color-text-secondary); }
+      .ai-stack { display: flex; flex-direction: column; gap: 12px; }
+      .ai-card { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+      .ai-card__title { margin: 0; font-size: 16px; }
+      .ai-field { display: flex; flex-direction: column; gap: 5px; }
+      .ai-field__label { font-size: 13px; font-weight: 600; color: var(--color-text-secondary); }
+      .ai-field__help { font-size: 12px; color: var(--color-text-muted); }
+      .ai-input, .ai-select { width: 100%; padding: 10px 12px; border: 1px solid var(--color-border-strong); border-radius: 10px; background: var(--color-surface); color: var(--color-text-primary); font: inherit; font-size: 15px; }
+      .ai-check { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+      .ai-check input { width: 18px; height: 18px; }
+      .ai-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+      .ai-btn { min-height: 40px; padding: 0 14px; border: 1px solid var(--color-border-strong); border-radius: 10px; background: var(--color-surface); color: var(--color-text-primary); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+      .ai-btn--primary { background: var(--color-primary); border-color: var(--color-primary); color: #fff; }
+      .ai-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .ai-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+      .ai-pill { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+      .ai-pill--on { background: var(--color-success-soft); color: var(--color-success); }
+      .ai-pill--off { background: var(--color-warning-soft); color: var(--color-warning); }
+      .ai-alert { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--color-border); }
+      .ai-alert--danger { background: var(--color-danger-soft); border-color: #f2b8b5; color: var(--color-danger); }
+      .ai-alert--success { background: var(--color-success-soft); border-color: #b7dcc6; color: var(--color-success); }
+      .ai-alert__title { margin: 0; font-size: 14px; font-weight: 700; }
+      .ai-alert__text { margin: 2px 0 0; font-size: 13px; }
+      .ai-empty { padding: 16px; text-align: center; color: var(--color-text-muted); font-size: 14px; }
+      .ai-list { display: flex; flex-direction: column; gap: 10px; }
+      .ai-ticket { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 6px; }
+      .ai-ticket__head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+      .ai-ticket__id { font-size: 12px; color: var(--color-text-muted); margin-left: auto; }
+      .ai-ticket__title { margin: 0; font-size: 15px; font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .ai-ticket__meta { margin: 0; font-size: 12px; color: var(--color-text-muted); }
+      .ai-ticket__error { margin: 0; font-size: 12px; color: var(--color-danger); overflow-wrap: anywhere; }
+      .ai-ticket__actions { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+      .ai-chip { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px; background: var(--color-surface-sunken); border: 1px solid var(--color-border); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.02em; }
+      .ai-chip--amber { background: var(--color-warning-soft); color: var(--color-warning); border-color: #f0d9b5; }
+    </style>
+  </head>
+  <body>
+    <!-- Standalone demo shell. In a real console, render into a tab body instead
+         of using this page, or keep the shell and mount into #admin-ai-root. -->
+    <div id="admin-ai-root"></div>
+    <script type="module" src="./ai-settings.js"></script>
+  </body>
+</html>

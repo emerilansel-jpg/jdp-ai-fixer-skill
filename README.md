@@ -1,0 +1,175 @@
+# jdp-ai-fixer-skill
+
+A reusable skill package for the **in-app AI agent + bug report / feature request + AI fixer** system.
+
+It bundles four things that work together:
+
+1. **In-app assistant** (`templates/frontend/asisten-chat.js` + `templates/worker/chat-routes.js`)
+   — a floating chat widget with a fixed tool whitelist, 2-step confirmation for
+   mutations, and an audit log.
+2. **Ticket intake** (`templates/worker/tickets.js`, `ticketEmail.js`, `migrations/0001_tickets.sql`)
+   — bug reports and feature requests with statuses, approval, verification,
+   email notifications, reply-by-email ingest, and escalation after failed fix attempts.
+3. **AI fixer** (`templates/scripts/ai-fixer.mjs`, `templates/.github/workflows/ai-fixer.yml`)
+   — a GitHub Actions runner that asks an LLM (through the app's Worker proxy)
+   for JSON edit actions, applies them under strict path guardrails, runs tests,
+   commits to a branch, deploys only when tests pass, and reports back.
+4. **Admin console** (`templates/admin/ai-settings.js` + `templates/worker/ai-settings-routes.js`)
+   — settings for the AI fixer and LLM provider, a "test connection" button,
+   token status, and a ticket list with approve/reject/dispatch.
+
+Read [`SKILL.md`](./SKILL.md) for the full skill description, architecture
+diagram, security model and install checklist.
+
+## Quick start
+
+```bash
+git clone https://github.com/emerilansel-jpg/jdp-ai-fixer-skill.git
+cd jdp-ai-fixer-skill
+```
+
+Copy the templates into your project (adjust import paths to your layout):
+
+```
+templates/.github/workflows/ai-fixer.yml       -> .github/workflows/ai-fixer.yml
+templates/scripts/ai-fixer.mjs                 -> scripts/ai-fixer.mjs
+templates/scripts/lib/fixer-runner-policy.mjs  -> scripts/lib/fixer-runner-policy.mjs
+templates/scripts/lib/fixer-cache-bump.mjs     -> scripts/lib/fixer-cache-bump.mjs
+templates/worker/*.js                          -> src/lib/ (or wherever your Worker modules live)
+templates/worker/migrations/0001_tickets.sql   -> migrations/0001_tickets.sql
+templates/admin/ai-settings.js                 -> public/platform-ai.js (or your admin console)
+templates/frontend/asisten-chat.js             -> public/modules/asisten-chat.js
+```
+
+Then copy `examples/fixer.config.json` to your repo root as `fixer.config.json`
+and edit the values for your project.
+
+### Secrets to set (names only)
+
+| Name | Where | Purpose |
+| ---- | ----- | ------- |
+| `FIXER_TOKEN` | Worker secret + GitHub Actions secret | Shared secret for `X-Fixer-Token` on `/api/fixer/*`. Generate with `openssl rand -hex 32`. |
+| `GITHUB_TOKEN` | Worker secret (fine-grained PAT: Contents read/write, Actions read) | Worker uses it to send `repository_dispatch`. Actions gets its own `GITHUB_TOKEN` automatically. |
+| `GITHUB_REPO` | Worker var/secret | `owner/repo` the fixer dispatches to (can also be set in admin settings). |
+| `RESEND_API_KEY` | Worker secret (optional) | Ticket status emails. |
+| `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | GitHub Actions secrets (optional) | Only if `deploy_cmd` uses `wrangler deploy`. |
+
+The **LLM provider key is not a GitHub secret** — it is stored in
+`platform_settings.llm_api_key` through the admin panel (or use the Workers AI
+binding with no key). See `examples/llm-config.md`.
+
+### Cloudflare deploy
+
+```bash
+# 1. Apply the D1 migration (edit the placeholder admin email first!)
+npx wrangler d1 migrations apply <DB_NAME> --local
+npx wrangler d1 migrations apply <DB_NAME> --remote
+
+# 2. Set Worker secrets
+npx wrangler secret put FIXER_TOKEN
+npx wrangler secret put GITHUB_TOKEN
+npx wrangler secret put GITHUB_REPO
+npx wrangler secret put RESEND_API_KEY        # optional
+
+# 3. Deploy
+npx wrangler deploy
+```
+
+Make sure `wrangler.toml` has an `[ai] binding = "AI"` section if you want
+Workers AI as the provider.
+
+### GitHub repo secrets
+
+In the app repo → Settings → Secrets and variables → Actions:
+
+- `FIXER_TOKEN` (required) — must equal the Worker secret.
+- `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` (optional, for wrangler deploy).
+
+### Smoke test with a sample bug ticket
+
+1. Open the app as any user and click the floating assistant button.
+2. Click **Lapor Bug**, type a short description, optionally paste a screenshot
+   with Ctrl+V, and send.
+3. The ticket should move `antri → diproses → menunggu_verifikasi` (or
+   `eskalasi` after 3 failed attempts).
+4. In GitHub → Actions, the **AI Fixer** workflow run shows the step-by-step log;
+   a branch `ai-fixer/ticket-<id>-<timestamp>` is pushed with the commit.
+5. In the admin console, open the ticket to see messages, summary, commit SHA,
+   and last error (if any).
+
+You can also trigger the workflow manually from the admin ticket list with
+**Jalankan Fixer** (`POST /api/platform/tickets/:id/dispatch`).
+
+## How to test the runner locally
+
+```bash
+node --check templates/scripts/ai-fixer.mjs
+node --check templates/scripts/lib/fixer-runner-policy.mjs
+node --check templates/scripts/lib/fixer-cache-bump.mjs
+node --check templates/frontend/asisten-chat.js
+node --check templates/admin/ai-settings.js
+node --check templates/worker/*.js
+```
+
+The runner itself needs `FIXER_TOKEN`, `FIXER_API_URL` and a `TICKET_ID`, and
+talks to your deployed Worker — run it from GitHub Actions.
+
+## FAQ
+
+**Why does the runner never get the LLM API key?**
+The Worker owns the provider config and exposes `POST /api/fixer/llm` guarded
+by `X-Fixer-Token`. The runner sends messages; the Worker calls the provider.
+The key never leaves the Worker.
+
+**What stops the AI from editing arbitrary files?**
+`validatePath` enforces an allowlist (`src/`, `public/`, `test/`, `migrations/`
+by default), blocks `.env*`, `.dev.vars*`, `.gitignore`, `.github/`, `scripts/`,
+`package*.json`, symlinks and path traversal. `edit` requires a unique
+`old_string`; whole-file `write` is rejected for existing files over 8KB.
+
+**What happens when the fixer fails?**
+The result callback (`failed` / `no_change`) increments `fix_attempts` and
+re-dispatches until `MAX_FIX_ATTEMPTS` (default 3). Then the ticket becomes
+`eskalasi`, a system message is added, and all active platform admins are emailed.
+
+**Why does a feature request wait for approval?**
+Features are product decisions: they start in `menunggu_approval` until an admin
+approves or rejects. If the reporter's email is an active platform admin, the
+request is auto-approved and dispatched immediately.
+
+**Can the assistant do destructive actions?**
+No. Mutating tools are never executed inline: the server creates a
+`pending_action` and the widget renders a confirmation card. Only an explicit
+"Ya, lanjutkan" by the same user posts `/api/chat/confirm`, within a 10-minute
+TTL, with the permission re-checked at confirm time and a `chat_audit` row written.
+
+**Does the runner require Cloudflare?**
+No. The runner is plain Node ESM. Cloudflare is only the reference Worker/D1
+implementation; you can port `fixer-routes.js` + `llm.js` to any server.
+
+**How do I change the test or deploy command?**
+Edit `check_cmd`, `test_cmd`, `deploy_cmd`, `migrate_cmd` in `fixer.config.json`
+(or set `CHECK_CMD`, `TEST_CMD`, `DEPLOY_CMD`, `MIGRATE_CMD` env vars in the workflow).
+
+**Do I need the PWA cache bump?**
+Only if your app uses the `CACHE_VERSION` + `?v=NN` + `SHELL_FILES` convention.
+Otherwise leave `cache_bump_cmd` empty and ignore `fixer-cache-bump.mjs`.
+
+## Security notes
+
+- Never commit `.dev.vars` or real tokens. This repo contains placeholders only.
+- Use a fine-grained GitHub PAT limited to the target repo (`Contents: read/write`,
+  `Actions: read`), not a classic `repo`-scoped token.
+- Rotate `FIXER_TOKEN` if a workflow log ever exposes it — the runner's
+  `sanitize()` strips it from logs and error reports, but rotate on suspicion.
+- The custom LLM base URL is SSRF-checked: https only, no credentials in the
+  URL, and hostnames resolving to loopback/private/link-local/CGNAT/reserved
+  addresses are rejected.
+- `platform_settings.llm_api_key` is write-only from the admin UI: responses
+  return `api_key_set` and a masked value, never the raw key.
+- Keep `allow_workflow_edits` and `allow_migrations_for_bugs` false unless you
+  understand the risk.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

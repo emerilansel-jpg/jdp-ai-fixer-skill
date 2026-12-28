@@ -1,0 +1,207 @@
+---
+name: jdp-ai-fixer-skill
+description: Package an in-app AI agent + bug report / feature request intake + sandboxed GitHub Actions AI fixer into a project. Use when the user wants an in-app assistant that cannot break code (whitelisted tools, 2-step confirmation, audit log), a bug/feature ticket system with admin approval, or an AI fixer that works on a branch in CI, runs tests, auto-deploys only when tests pass, and escalates to an admin after failed attempts.
+---
+
+# JDP AI Fixer Skill
+
+A reusable, self-hosted **in-app AI agent + ticket system + AI fixer** for web apps
+(Cloudflare Worker + static frontend + D1 is the reference stack, but the runner
+and patterns are portable).
+
+It gives a product four guarantees:
+
+| # | Guarantee | How |
+| - | --------- | --- |
+| A | **The in-app AI agent cannot break code.** | The LLM only returns a JSON action naming a whitelisted tool. Read-only tools run after a permission check; mutating tools are never executed inline — they create a `pending_action` row and the UI shows a 2-step confirmation card (`POST /api/chat/confirm` by the same user, 10-minute TTL, permission re-checked). Every mutation writes `chat_audit`. The agent has **no direct repo/DB access**: `org_id`/`user_id` always come from the session, and the LLM is only reachable through the server (`POST /api/fixer/llm` for the fixer, `callLlm` for chat) with a scoped `X-Fixer-Token`. |
+| B | **A bug report is fixed by an internal AI fixer in CI.** | Bug → ticket created with status `antri` → Worker sends a GitHub `repository_dispatch` (`ai-fixer`) → GitHub Actions checks out the repo, asks the LLM (via the Worker proxy) for JSON actions (`read`/`edit`/`write`/`reply`/`done`), applies edits under path guardrails, runs check + tests after every change, commits to `ai-fixer/ticket-<id>-<ts>` branch, deploys **only if tests pass**, fast-forwards `main`, and reports to `/api/fixer/result`. After `N` failed attempts (default 3) the ticket becomes `eskalasi` and admins are emailed. |
+| C | **A feature request needs admin approval.** | Feature → `menunggu_approval` until an admin approves (`POST /api/platform/tickets/:id/approve`) or rejects (`/reject`). If the reporter's email is an active platform admin, the request is **auto-approved** and dispatched immediately like a bug. |
+| D | **Admin area controls everything.** | Admin console tab with AI fixer on/off, GitHub repo & branch, `max_steps`, `max_attempts` before escalation, notify-email on/off, LLM provider (Workers AI or OpenAI-compatible base URL/model/API key), "Test connection", fixer-token status (set / not set), plus a ticket list with approve/reject/dispatch. Settings are stored in `platform_settings`. |
+
+---
+
+## Architecture (text diagram)
+
+```
+┌──────────────────────────── In-app frontend (PWA / SPA) ───────────────────────────┐
+│  asisten-chat.js                                                                    │
+│   ├─ chat panel  ── GET/POST /api/chat/{session,message,confirm,session/reset}     │
+│   ├─ "Lapor Bug" / "Minta Fitur" ── POST /api/tickets (multipart, Ctrl+V images)   │
+│   └─ 2-step confirmation card for pending mutations (never auto-executes)          │
+└───────────────────────────────────────┬────────────────────────────────────────────┘
+                                        │ cookie session (same-origin)
+┌───────────────────────────────────────▼────────────────────────────────────────────┐
+│                        Cloudflare Worker (Hono) + D1                               │
+│                                                                                     │
+│  chat-routes.js  ── whitelisted tools, pending actions, chat_audit, LLM call       │
+│  tickets.js      ── create bug/feature, approve/reject, verify, revision, escalate │
+│  fixer-dispatch  ── POST api.github.com/repos/<repo>/dispatches (event ai-fixer)   │
+│  fixer-routes.js ── /api/fixer/{config,llm,progress,result}  (X-Fixer-Token)        │
+│  llm.js          ── provider config + extractContent + SSRF-safe outbound URL      │
+│  ticketEmail.js  ── Resend outbound log + reply-by-email ingest (postal-mime)      │
+│  ai-settings-routes.js ── GET/PUT /api/platform/settings/ai, test connection       │
+│  admin panel     ── ai-settings.js (AI fixer + ticket list)                        │
+└───────────────┬──────────────────────────────────────────────┬─────────────────────┘
+                │ repository_dispatch (GITHUB_TOKEN)            │ POST /api/fixer/llm (X-Fixer-Token)
+                ▼                                              │ (provider key never leaves Worker)
+┌────────────────────────────── GitHub Actions ────────────────▼─────────────────────┐
+│  .github/workflows/ai-fixer.yml   (repository_dispatch: [ai-fixer])                │
+│    └─ node scripts/ai-fixer.mjs                                                    │
+│         ├─ GET  /api/fixer/config        (provider/model/max_steps)                │
+│         ├─ POST /api/fixer/llm           (LLM proxy, JSON action protocol)         │
+│         ├─ apply read/edit/write under path guardrails                            │
+│         ├─ CHECK_CMD + TEST_CMD gate after every change                           │
+│         ├─ optional cache bump (CACHE_BUMP_CMD or built-in helper)                 │
+│         ├─ git commit → branch ai-fixer/ticket-<id>-<ts> → push                    │
+│         ├─ DEPLOY_CMD (only if tests passed) → push main                           │
+│         └─ POST /api/fixer/result   (deployed | failed | no_change)                │
+│                                                                                    │
+│  scripts/lib/fixer-runner-policy.mjs  (context plan, read tracker, diff guard)     │
+│  scripts/lib/fixer-cache-bump.mjs     (optional PWA CACHE_VERSION / ?v= bump)      │
+└────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Ticket lifecycle
+
+```
+bug ─────────────────────────────────────────────► antri ──► diproses ──► menunggu_verifikasi ──► selesai
+feature ──► menunggu_approval ──(admin approve)──► antri          │              │
+              │ (admin reject)                      ▲             │ (tests fail) │ (reporter: still broken)
+              ▼                                     │             ▼              ▼
+           ditolak                          retry < N attempts  antri         revisi ──► (re-dispatch)
+                                                    │
+                                          N attempts exhausted
+                                                    ▼
+                                                eskalasi  (admins emailed; admin can re-dispatch)
+```
+
+---
+
+## Install checklist (another project)
+
+Copy the templates into your repo and adapt imports to your layout.
+
+1. **Copy the runner + workflow**
+   - `templates/scripts/ai-fixer.mjs` → `<repo>/scripts/ai-fixer.mjs`
+   - `templates/scripts/lib/fixer-runner-policy.mjs` → `<repo>/scripts/lib/fixer-runner-policy.mjs`
+   - `templates/scripts/lib/fixer-cache-bump.mjs` → `<repo>/scripts/lib/fixer-cache-bump.mjs`
+   - `templates/.github/workflows/ai-fixer.yml` → `<repo>/.github/workflows/ai-fixer.yml`
+   - Replace `FIXER_API_URL` (`https://your-app.example.com`) with your Worker URL.
+2. **Add `fixer.config.json`** (see `examples/fixer.config.json`) at the repo root
+   — or set the same values as env vars in the workflow. Configure:
+   `api_url`, `base_url`/branch, `check_cmd`, `test_cmd`, `deploy_cmd`, `migrate_cmd`,
+   `allowed_paths`, `protected_paths`, optional cache-bump settings.
+3. **Add Worker secrets** (`wrangler secret put ...` or `.dev.vars` locally, never committed):
+   - `FIXER_TOKEN` — random 32+ byte hex, shared with the Actions secret of the same name.
+   - `GITHUB_TOKEN` — fine-grained PAT with `Contents: read/write` + `Actions: read` on the repo (used for `repository_dispatch`).
+   - `GITHUB_REPO` — `owner/repo`.
+   - `RESEND_API_KEY` (optional) — ticket status emails.
+4. **Apply the D1 migration** `templates/worker/migrations/0001_tickets.sql`
+   (edit the placeholder admin email first) and insert your own admin row into `platform_admins`.
+5. **Add the Worker modules** (adapt import paths):
+   - `llm.js`, `fixer-routes.js` (mount at `/api/fixer`), `tickets.js`,
+     `fixer-dispatch.js`, `ticketEmail.js`, `chat-routes.js` (mount at `/api/chat`),
+     `ai-settings-routes.js` (mount at `/api/platform`).
+   - Wire `email()` in your Worker entry to `resolveTicketRecipient` + `handleTicketEmail`.
+6. **Add the frontend widget** `templates/frontend/asisten-chat.js`, call
+   `initAsistenChat({ role, nama, email })` after login, and add the
+   `asisten-*` CSS (the template injects its own `<style>`).
+7. **Add the admin panel** `templates/admin/ai-settings.js` (+ `.html` shell) to
+   your admin console; it calls `GET/PUT /api/platform/settings/ai` and the
+   existing `/api/platform/tickets*` endpoints.
+8. **Set GitHub secrets** in the app repo: `FIXER_TOKEN` (required),
+   `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (only if `DEPLOY_CMD` uses wrangler).
+9. **Configure the LLM** in the admin panel (Workers AI binding `AI` in
+   `wrangler.toml`, or an OpenAI-compatible base URL + model + key). Click
+   **Tes Koneksi**.
+10. **Smoke test**: submit a bug ticket from the widget → check the ticket moves
+    `antri → diproses → menunggu_verifikasi`; check the Actions run log and the
+    created `ai-fixer/ticket-*` branch. Submit a feature ticket → stays
+    `menunggu_approval` until approved (auto-approved for an admin email).
+
+---
+
+## Security model
+
+| Threat | Control |
+| ------ | ------- |
+| Prompt injection tries to run arbitrary code | The agent has no shell/repo/DB tool. Tools are a fixed whitelist; args are validated per tool; `org_id`/`user_id` come from the session only. |
+| Agent mutates data without consent | Mutating tools create a `pending_action`; only the same user's explicit `POST /api/chat/confirm` executes it; 10-minute TTL; permission re-checked at confirm; `chat_audit` row written. |
+| Crew escalates privileges via chat | `CREW_ALLOWED_TOOLS` is enforced server-side (ticket tools only), never from the prompt. |
+| Provider API key leaks to CI or the browser | The runner calls `POST /api/fixer/llm`; the browser calls `/api/chat/*`; the key lives in `platform_settings` and is only reported as `api_key_set` + masked. |
+| SSRF via a custom LLM base URL | `assertSafeOutboundUrl`: https only, no credentials in URL, blocks localhost/loopback/private/link-local/CGNAT/reserved IPv4+IPv6, resolves via DNS-over-HTTPS and checks every address. |
+| Unauthenticated fixer callbacks | Every `/api/fixer/*` request requires `X-Fixer-Token`, compared in constant time; missing `FIXER_TOKEN` → 503. |
+| Fixer edits outside allowed folders / touches secrets | `validatePath` enforces an allowlist (`src/`, `public/`, `test/`, `migrations/` by default), blocks `.env*`, `.dev.vars*`, `.gitignore`, `.github/`, `scripts/`, `package*.json`, symlinks, path traversal, and the runner itself. |
+| Fixer silently rewrites big files | `edit` requires `old_string` to match exactly once; whole-file `write` is rejected for existing files > 8KB and capped at 300KB / 15 files per run. |
+| Fixer ships broken code | Check + test run after every change; deploy only happens after a green run; a bump-only or no-op diff is rejected (`isSubstantiveDiff`); a failed cache bump is rolled back. |
+| Infinite/looping LLM | `max_steps` clamp (≤60), max 12 steps without an edit, repeated-read detection + nudge, then fail. |
+| Fixer retries forever | `MAX_FIX_ATTEMPTS = 3`; then status `eskalasi` + email to all active platform admins; repeated callbacks are ignored once escalated. |
+| Email reply spoofing | Inbound replies are only accepted from the ticket reporter or an active platform admin; deduped by Message-ID; quoted history stripped. |
+| Runaway email | Outbound log in `ticket_emails`; all email helpers are best-effort and never throw. |
+| Logs leak tokens | `sanitize()` strips `FIXER_TOKEN`, `GITHUB_TOKEN`, and credentialed git URLs from every log line and error report. |
+
+---
+
+## File map (this repo)
+
+```
+SKILL.md                                   ← you are here
+README.md                                  ← quick start, FAQ, security notes, license
+LICENSE                                    ← MIT (copyright "JDP")
+examples/
+  fixer.config.json                        ← config file shape for the runner
+  llm-config.md                            ← provider options + platform_settings keys
+templates/
+  .github/workflows/ai-fixer.yml           ← repository_dispatch workflow
+  scripts/ai-fixer.mjs                     ← generic runner (JSON action protocol)
+  scripts/lib/fixer-runner-policy.mjs      ← context plan, read tracker, diff guard
+  scripts/lib/fixer-cache-bump.mjs         ← optional PWA cache bump
+  worker/
+    fixer-routes.js                        ← /api/fixer/{config,llm,progress,result}
+    llm.js                                 ← provider config + extractContent + SSRF guard
+    tickets.js                             ← ticket lifecycle, notifications, escalation
+    fixer-dispatch.js                      ← GitHub repository_dispatch
+    ticketEmail.js                         ← outbound email log + reply ingest
+    chat-routes.js                         ← /api/chat/* (whitelist, confirm, audit)
+    ai-settings-routes.js                  ← /api/platform/settings/ai
+    migrations/0001_tickets.sql            ← tickets, messages, attachments, emails,
+                                             chat_*, platform_settings, platform_admins
+  admin/
+    ai-settings.js                         ← admin panel module (settings + ticket list)
+    ai-settings.html                       ← standalone demo shell
+  frontend/
+    asisten-chat.js                        ← floating assistant widget
+```
+
+---
+
+## How to customize
+
+| Setting | Where | Notes |
+| ------- | ----- | ----- |
+| App URL | `fixer.config.json` → `api_url`, or `FIXER_API_URL` env in the workflow | Worker base URL. |
+| Repo / branch | `base_branch` in config; `github_repo` in admin settings or `GITHUB_REPO` secret | Runner pushes branch `ai-fixer/ticket-<id>-<ts>` and fast-forwards `base_branch`. |
+| Test command | `test_cmd` (default `npm test`), `check_cmd` (default `npm run check`) | Run after every edit/write; empty string skips that step. |
+| Deploy command | `deploy_cmd` (e.g. `npx wrangler deploy`), `migrate_cmd` | Only runs after a green test gate; `migrate_cmd` only when `migrations/` changed. |
+| Cache bump | `cache_bump_cmd` (custom command) or built-in `fixer-cache-bump.mjs` with `cache_public_dir`, `cache_sw_file`, `cache_prefix`, `cache_module_dir`, `cache_entry_prefix` | Leave `cache_bump_cmd` empty and use the built-in helper only if you follow the `CACHE_VERSION` + `?v=NN` + `SHELL_FILES` convention. Otherwise set `cache_bump_cmd` to your own script or leave it empty. |
+| Allowed folders | `allowed_paths`, `protected_paths`, `allow_workflow_edits`, `allow_migrations_for_bugs` | Guardrails for LLM writes. |
+| LLM provider | Admin panel → AI Settings (stored in `platform_settings`) or `examples/llm-config.md` | Workers AI (`env.AI`) or OpenAI-compatible (`base_url` https + `model` + `api_key`). `llm_max_steps` caps the LLM loop. |
+| Max attempts before escalation | `ai_max_attempts` setting, or `MAX_FIX_ATTEMPTS` in `tickets.js` | Default 3. |
+| App identity in prompt | `app_name`, `app_stack` in config | Shown to the LLM. |
+
+---
+
+## Notes & limitations
+
+- The reference stack is Cloudflare Workers (Hono), D1, R2, Resend, and GitHub
+  Actions. The runner (`scripts/ai-fixer.mjs`) is plain Node 20+ ESM and works
+  with any CI that can run `node`.
+- `tickets.js` / `ticketEmail.js` expect small helpers in your Worker
+  (`db.js` with `all/first/run/newId/nowIso`, `validate.js` with `readJson` and
+  `ValidationError`, `platformAuth.js` with `findActivePlatformAdmin`,
+  `hash.js` with `randomHex`, `resend.js` with `sendTicketUpdateEmail`,
+  `ticketAttachments.js` optional). Adjust imports to your layout.
+- `chat-routes.js` includes `loadCaller` as a placeholder — replace it with your
+  real cookie-session lookup.
+- No secrets are included in this repo. Every token, account id, email address
+  and production URL has been replaced with a placeholder.
