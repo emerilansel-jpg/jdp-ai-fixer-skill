@@ -44,6 +44,21 @@ Settings). The provider key stays in the database or Worker secret.
 | `llm_model` | Model id | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` |
 | `llm_api_key` | Provider API key (write-only from the admin UI) | empty |
 | `llm_max_steps` | Max LLM turns per fixer run (1–100) | `40` |
+| `llm_reasoning_level` | Reasoning effort: `low`, `medium`, `high`, `max` (`max` maps to provider `high`) | `medium` |
+
+### Reasoning models and fallbacks
+
+- `llm_reasoning_level` is sent as `reasoning_effort` to both Workers AI and
+  OpenAI-compatible endpoints. Providers that reject the field with HTTP 400 are
+  retried automatically without `reasoning_effort` (and then without
+  `response_format`).
+- `extractContent` accepts `message.content`, then `message.reasoning_content`,
+  then `message.reasoning`, strips `<think>` tags, then falls back to
+  `choice.text`.
+- If the model returns empty content with `finish_reason=length` (or no finish
+  reason), the call is retried once with a higher `max_tokens` (up to 16384).
+- Setting a level higher than the provider supports is safe: the fallback
+  retries without the unsupported field.
 
 Other settings used by the AI agent/fixer (optional keys):
 

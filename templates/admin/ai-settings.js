@@ -4,8 +4,17 @@
 // It renders two sections into a host element:
 //   1. "Pengaturan AI" — AI fixer on/off, GitHub repo & branch, max attempts,
 //      notify email, LLM provider (Workers AI or OpenAI-compatible base URL /
-//      model / API key), test connection, fixer token status.
+//      model / API key / reasoning level low|medium|high|max), test
+//      connection, fixer token status.
 //   2. "Tiket" — ticket list with approve/reject/dispatch buttons (sketch).
+//
+// View structure in the reference app:
+//   Admin tabs:     Tiket, Organisasi
+//   Developer tabs: AI & Fixer, Chat, Logs, Credentials
+//     - Chat        -> POST /api/platform/developer/chat/message (dispatches
+//                      fix/feature jobs via POST /api/platform/developer/jobs)
+//     - Logs        -> /api/platform/developer/logs/{audit,emails,tickets,chat,fixer}
+//     - Credentials -> /api/platform/developer/credentials (+ /reveal, audited)
 //
 // Backend contract (cookie-authenticated admin session):
 //   GET  /api/platform/settings/ai       -> { ok, settings }
@@ -14,7 +23,7 @@
 //   GET  /api/platform/tickets           -> { ok, tickets }
 //   POST /api/platform/tickets/:id/approve  { note }
 //   POST /api/platform/tickets/:id/reject   { note }
-//   POST /api/platform/tickets/:id/dispatch {}
+//   POST /api/platform/tickets/:id/dispatch { force? }
 //
 // If your console already has helpers (h(), api(), toast()), replace the tiny
 // helpers below with them — the structure stays the same.
@@ -211,6 +220,29 @@ export async function renderAiSettings(host) {
   });
   stepsInput.value = String(settings.llm_max_steps ?? 40);
 
+  const reasoningSel = h(
+    'select',
+    { class: 'ai-select' },
+    h('option', { value: 'low', text: 'Low — cepat, hemat token' }),
+    h('option', { value: 'medium', text: 'Medium — seimbang (bawaan)' }),
+    h('option', { value: 'high', text: 'High — penalaran lebih dalam' }),
+    h('option', { value: 'max', text: 'Max — paling dalam (dipetakan ke high oleh penyedia)' })
+  );
+  const reasoningLevels = Array.isArray(settings.llm_reasoning_levels)
+    ? settings.llm_reasoning_levels
+    : ['low', 'medium', 'high', 'max'];
+  reasoningSel.replaceChildren(
+    ...reasoningLevels.map((level) =>
+      h('option', {
+        value: level,
+        text: `${level[0].toUpperCase()}${level.slice(1)}${level === 'max' ? ' (dipetakan ke high oleh penyedia)' : ''}`,
+      })
+    )
+  );
+  reasoningSel.value = reasoningLevels.includes(settings.llm_reasoning_level)
+    ? settings.llm_reasoning_level
+    : 'medium';
+
   const customFields = h(
     'div',
     { class: 'ai-stack' },
@@ -250,6 +282,7 @@ export async function renderAiSettings(host) {
       ai_max_attempts: Number(attemptsInput.value),
       llm_provider: provider,
       llm_max_steps: Number(stepsInput.value),
+      llm_reasoning_level: reasoningSel.value,
     };
     if (provider === 'openai_compatible') {
       body.llm_base_url = baseUrlInput.value.trim();
@@ -388,6 +421,16 @@ export async function renderAiSettings(host) {
       h('span', { class: 'ai-field__label', text: 'Batas langkah fixer (max_steps)' }),
       stepsInput,
       h('span', { class: 'ai-field__help', text: 'Angka 1–100. Menentukan berapa langkah maksimal fixer bekerja.' })
+    ),
+    h(
+      'label',
+      { class: 'ai-field' },
+      h('span', { class: 'ai-field__label', text: 'Level reasoning' }),
+      reasoningSel,
+      h('span', {
+        class: 'ai-field__help',
+        text: 'Diteruskan ke penyedia sebagai reasoning_effort. Jika penyedia menolak, permintaan diulang tanpa field tersebut.',
+      })
     )
   );
 

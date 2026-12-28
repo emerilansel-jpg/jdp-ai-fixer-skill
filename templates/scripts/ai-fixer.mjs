@@ -33,7 +33,7 @@ import {
   restoreCacheBump,
 } from './lib/fixer-cache-bump.mjs';
 import {
-  MAX_STEPS_WITHOUT_EDIT,
+  MAX_INVALID_JSON_RETRIES,
   MAX_REPEAT_READ_NUDGES,
   REPEAT_READ_NUDGE,
   clampMaxSteps,
@@ -41,6 +41,7 @@ import {
   createReadTracker,
   describeAction,
   isSubstantiveDiff,
+  maxStepsWithoutEdit,
   parseAllowlist,
   parsePathLines,
   readSignature,
@@ -201,6 +202,7 @@ async function reportProgress(status, message) {
   log(`progress(${status}): ${message}`);
   const res = await postFixer('/api/fixer/progress', {
     ticket_id: TICKET_ID,
+    attempt: Number.parseInt(TICKET_ATTEMPT, 10) || 1,
     status,
     message: sanitize(message).slice(0, 2000),
   });
@@ -523,7 +525,7 @@ function buildTaskMessage() {
     '',
     'Langkah yang disarankan:',
     '1. "read" file yang relevan (pakai start_line/line_count bila file besar, mis. 40 baris di sekitar bug).',
-    '2. "edit" dengan old_string unik dan perubahan minimal.',
+    '2. SEGERA "edit" begitu file yang relevan sudah terbaca — jangan terus membaca file lain tanpa mengubah apa pun. "edit" dengan old_string unik dan perubahan minimal.',
     '3. Runner menjalankan tes; jika gagal, perbaiki dengan "edit" lagi. Jika tes lulus tetapi masih ada poin tiket yang belum dikerjakan, lanjutkan "edit".',
     '4. Panggil "done" setelah semua poin tiket selesai dan tes lulus. Jika ada tes yang mengunci perilaku lama, ubah assertion-nya agar sesuai perubahan yang disengaja.',
   ]
@@ -573,7 +575,9 @@ async function runLlmLoop({ maxSteps, repoMap, pkgJson, model, provider }) {
   let lastSummary = '';
   let llmCalls = 0;
   const readTracker = createReadTracker();
+  const noEditLimit = maxStepsWithoutEdit(maxSteps);
   let stepsWithoutEdit = 0;
+  let invalidJsonRetries = 0;
   let repeatNudges = 0;
 
   /** Runs the configured check command then the test command. */
@@ -593,7 +597,7 @@ async function runLlmLoop({ maxSteps, repoMap, pkgJson, model, provider }) {
   }
 
   for (let step = 1; step <= maxSteps; step += 1) {
-    if (stepsWithoutEdit >= MAX_STEPS_WITHOUT_EDIT) {
+    if (stepsWithoutEdit >= noEditLimit) {
       return {
         outcome: 'failed',
         error: `Tidak ada edit setelah ${stepsWithoutEdit} langkah tanpa perubahan file (${llmCalls} panggilan LLM).`,
@@ -613,9 +617,16 @@ async function runLlmLoop({ maxSteps, repoMap, pkgJson, model, provider }) {
         role: 'user',
         content: 'Balasanmu bukan JSON yang valid. Balas HANYA dengan satu objek JSON valid sesuai format (action read/edit/write/reply/done).',
       });
-      stepsWithoutEdit += 1;
+      // Malformed JSON is a formatting slip, not exploration: tolerate a couple
+      // of retries before it counts toward the no-edit guard.
+      invalidJsonRetries += 1;
+      if (invalidJsonRetries > MAX_INVALID_JSON_RETRIES) {
+        invalidJsonRetries = 0;
+        stepsWithoutEdit += 1;
+      }
       continue;
     }
+    invalidJsonRetries = 0;
 
     const kind = action.action.trim().toLowerCase();
 
@@ -744,6 +755,7 @@ async function runLlmLoop({ maxSteps, repoMap, pkgJson, model, provider }) {
       changedPaths.add(check.rel);
       readTracker.reset();
       stepsWithoutEdit = 0;
+      invalidJsonRetries = 0;
       repeatNudges = 0;
       const explanation = typeof action.explanation === 'string' ? action.explanation.trim().slice(0, 500) : '';
       if (explanation) lastSummary = explanation;
@@ -827,6 +839,7 @@ async function runLlmLoop({ maxSteps, repoMap, pkgJson, model, provider }) {
       }
       readTracker.reset();
       stepsWithoutEdit = 0;
+      invalidJsonRetries = 0;
       repeatNudges = 0;
       lastSummary = typeof action.summary === 'string' ? action.summary.trim().slice(0, 2000) : lastSummary;
       log(`write diterapkan: ${planned.map((f) => f.rel).join(', ')}`);
@@ -1141,6 +1154,7 @@ try {
 if (finalResult) {
   const body = {
     ticket_id: TICKET_ID,
+    attempt: Number.parseInt(TICKET_ATTEMPT, 10) || 1,
     status: finalResult.status,
   };
   if (finalResult.commit_sha) body.commit_sha = finalResult.commit_sha;

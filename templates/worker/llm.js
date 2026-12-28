@@ -21,6 +21,38 @@ export const DEFAULT_LLM_PROVIDER = 'workers_ai';
 export const DEFAULT_LLM_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 export const DEFAULT_LLM_MAX_STEPS = 40;
 
+// Reasoning level (low | medium | high | max). Stored in platform_settings as
+// `llm_reasoning_level` and forwarded to the provider as `reasoning_effort`
+// when supported; providers that reject the field are retried without it.
+export const REASONING_LEVELS = Object.freeze(['low', 'medium', 'high', 'max']);
+export const DEFAULT_REASONING_LEVEL = 'medium';
+
+const REASONING_EFFORT_MAP = Object.freeze({
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  max: 'high',
+});
+
+/** Returns a valid reasoning level, falling back to the default. */
+export function normalizeReasoningLevel(value) {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return REASONING_LEVELS.includes(text) ? text : DEFAULT_REASONING_LEVEL;
+}
+
+/** Strict validation for API input: only low|medium|high|max accepted. */
+export function validateReasoningLevel(value) {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!REASONING_LEVELS.includes(text)) {
+    throw new ValidationError('Level reasoning harus salah satu dari: low, medium, high, max.');
+  }
+  return text;
+}
+
+export function reasoningEffortFor(level) {
+  return REASONING_EFFORT_MAP[normalizeReasoningLevel(level)];
+}
+
 const DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
 const DNS_CACHE = new Map();
 const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -194,6 +226,7 @@ export async function getLlmConfig(env) {
     model: settings.llm_model || DEFAULT_LLM_MODEL,
     api_key: settings.llm_api_key || '',
     max_steps: Number.isInteger(maxSteps) && maxSteps > 0 ? maxSteps : DEFAULT_LLM_MAX_STEPS,
+    reasoning_level: normalizeReasoningLevel(settings.llm_reasoning_level),
   };
 }
 
@@ -209,6 +242,19 @@ function joinContentParts(content) {
       .join('');
   }
   return '';
+}
+
+function stripThinkingTags(text) {
+  return String(text ?? '')
+    .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+    .replace(/^[\s\S]*?<\/think(?:ing)?>/i, '');
+}
+
+/** Reads finish_reason from an OpenAI-compatible payload (may be null). */
+function extractFinishReason(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const reason = payload.choices?.[0]?.finish_reason;
+  return typeof reason === 'string' ? reason : null;
 }
 
 /**
@@ -233,6 +279,13 @@ export function extractContent(result, depth = 0) {
     const choice = result.choices[0];
     const content = joinContentParts(choice.message?.content);
     if (content) return content;
+    // Reasoning models often return the answer in `reasoning_content` /
+    // `reasoning` with an empty `content`.
+    const reasoning = joinContentParts(
+      choice.message?.reasoning_content ?? choice.message?.reasoning ?? ''
+    );
+    const cleaned = stripThinkingTags(reasoning).trim();
+    if (cleaned) return cleaned;
     if (typeof choice.text === 'string') return choice.text;
   }
   // OpenAI Responses API shape: { output: [{ type: 'message', content: [{ type: 'output_text', text }] }] }
@@ -266,24 +319,28 @@ export async function callLlm(env, {
   }
   const config = await getLlmConfig(env);
 
+  const reasoningEffort = reasoningEffortFor(config.reasoning_level);
+
   if (config.provider === 'workers_ai') {
     const AI = env?.AI;
     if (!AI || typeof AI.run !== 'function') {
       throw new ValidationError('Binding Workers AI belum tersedia.');
     }
+    const baseInput = { messages, max_tokens, temperature };
+    let result;
     try {
-      const result = await AI.run(config.model, {
-        messages,
-        max_tokens,
-        temperature,
-      });
-      const content = extractContent(result);
-      if (!content) throw new ValidationError('Respons LLM kosong.');
-      return content;
-    } catch (error) {
-      if (error instanceof ValidationError) throw error;
-      throw new ValidationError(`Gagal memanggil Workers AI: ${String(error?.message || error)}`);
+      result = await AI.run(config.model, { ...baseInput, reasoning_effort: reasoningEffort });
+    } catch {
+      // Some models/bindings reject reasoning_effort — retry without it.
+      try {
+        result = await AI.run(config.model, baseInput);
+      } catch (retryError) {
+        throw new ValidationError(`Gagal memanggil Workers AI: ${String(retryError?.message || retryError)}`);
+      }
     }
+    const content = extractContent(result);
+    if (!content) throw new ValidationError('Respons LLM kosong.');
+    return content;
   }
 
   if (config.provider === 'openai_compatible') {
@@ -297,35 +354,73 @@ export async function callLlm(env, {
     const endpoint = `${config.base_url.replace(/\/+$/, '')}/chat/completions`;
     const headers = { 'Content-Type': 'application/json' };
     if (config.api_key) headers.Authorization = `Bearer ${config.api_key}`;
-    const body = {
+    let body = {
       model: config.model,
       messages,
       temperature,
       max_tokens,
+      reasoning_effort: reasoningEffort,
     };
     if (json) {
       body.response_format = { type: 'json_object' };
     }
-    let response;
-    try {
-      response = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (error) {
-      throw new ValidationError(`Gagal menghubungi server LLM: ${String(error?.message || error)}`);
+
+    /** POSTs `payload`; on 400 strips reasoning_effort / response_format and retries. */
+    async function postOnce(payload) {
+      let current = { ...payload };
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        let response;
+        try {
+          response = await fetch(endpoint, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(current),
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+        } catch (error) {
+          throw new ValidationError(`Gagal menghubungi server LLM: ${String(error?.message || error)}`);
+        }
+        if (response.status === 400 && ('reasoning_effort' in current || 'response_format' in current)) {
+          const retryBody = { ...current };
+          if ('reasoning_effort' in retryBody) delete retryBody.reasoning_effort;
+          else delete retryBody.response_format;
+          current = retryBody;
+          continue;
+        }
+        if (!response.ok) {
+          const detail = await response.text().catch(() => '');
+          throw new ValidationError(
+            `Server LLM mengembalikan status ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`
+          );
+        }
+        const payloadOut = await response.json().catch(() => null);
+        return {
+          content: extractContent(payloadOut),
+          finishReason: extractFinishReason(payloadOut),
+          payload: payloadOut,
+        };
+      }
+      throw new ValidationError('Server LLM menolak permintaan (status 400).');
     }
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '');
+
+    let { content, finishReason } = await postOnce(body);
+
+    // Reasoning models can spend the whole max_tokens budget on reasoning and
+    // return empty content with finish_reason=length. Retry once with a larger
+    // budget (capped at 16384, matching the proxy limit).
+    if (!content && (finishReason === 'length' || finishReason === null || finishReason === '')) {
+      const bigger = Math.min(16384, Math.max(max_tokens * 2, 4096));
+      if (bigger > max_tokens) {
+        body = { ...body, max_tokens: bigger };
+        ({ content, finishReason } = await postOnce(body));
+      }
+    }
+
+    if (!content) {
       throw new ValidationError(
-        `Server LLM mengembalikan status ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`
+        `Respons LLM kosong${finishReason ? ` (finish_reason=${finishReason})` : ''}.`
       );
     }
-    const payload = await response.json().catch(() => null);
-    const content = extractContent(payload);
-    if (!content) throw new ValidationError('Respons LLM kosong.');
     return content;
   }
 

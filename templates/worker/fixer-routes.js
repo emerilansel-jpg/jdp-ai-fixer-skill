@@ -77,6 +77,31 @@ function requireTicketId(value) {
   return id;
 }
 
+/**
+ * Reads the optional `attempt` field from a runner callback. Returns null when
+ * omitted (backward compatible with older runners), otherwise a positive int.
+ */
+function parseAttempt(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isInteger(parsed) || parsed < 1) return null;
+  return parsed;
+}
+
+/** True when a callback belongs to an older attempt than the current one. */
+function isStaleAttempt(ticket, attempt) {
+  if (attempt === null) return false;
+  return attempt < Number(ticket.fix_attempts ?? 0);
+}
+
+const STALE_RESPONSE = Object.freeze({ ok: false, stale: true, error: 'Percobaan ini sudah usang.' });
+
+// Terminal / deployed statuses that a late failure callback must never reset.
+const PROTECTED_STATUSES = new Set([
+  TICKET_STATUSES.MENUNGGU_VERIFIKASI,
+  TICKET_STATUSES.SELESAI,
+]);
+
 // ---------------------------------------------------------------------------
 // GET /api/fixer/config — LLM config + repo/test info for the Actions runner
 // ---------------------------------------------------------------------------
@@ -187,9 +212,13 @@ fixerRouter.post('/progress', async (c) => {
     throw new ValidationError("status harus 'running' atau 'info'.");
   }
   const message = typeof body.message === 'string' ? body.message.trim().slice(0, 2000) : '';
+  const attempt = parseAttempt(body.attempt);
 
   const ticket = await getTicket(db, ticketId);
   if (!ticket) throw notFound();
+  if (isStaleAttempt(ticket, attempt)) {
+    return c.json(STALE_RESPONSE, 409);
+  }
 
   const now = nowIso();
   if (status === 'running') {
@@ -232,9 +261,13 @@ fixerRouter.post('/result', async (c) => {
   const commitSha = typeof body.commit_sha === 'string' ? body.commit_sha.trim().slice(0, 100) : null;
   const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 4000) : null;
   const errorText = typeof body.error === 'string' ? body.error.trim().slice(0, 4000) : null;
+  const attempt = parseAttempt(body.attempt);
 
   const ticket = await getTicket(db, ticketId);
   if (!ticket) throw notFound();
+  if (isStaleAttempt(ticket, attempt)) {
+    return c.json(STALE_RESPONSE, 409);
+  }
   const now = nowIso();
 
   if (status === 'deployed') {
@@ -283,6 +316,12 @@ fixerRouter.post('/result', async (c) => {
   // or system messages; the manager handles it from here).
   if (ticket.status === TICKET_STATUSES.ESKALASI) {
     return c.json({ ok: true, ticket: publicTicket(ticket), escalated: true, already_escalated: true });
+  }
+
+  // A late failure callback must never pull a deployed/closed ticket back into
+  // the queue: ignore it and keep the ticket where it is.
+  if (PROTECTED_STATUSES.has(ticket.status)) {
+    return c.json({ ok: true, ticket: publicTicket(ticket), ignored: true, protected_status: true });
   }
 
   // Attempts exhausted -> escalate to the platform manager (status `eskalasi`),

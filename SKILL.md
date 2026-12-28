@@ -16,7 +16,8 @@ It gives a product four guarantees:
 | A | **The in-app AI agent cannot break code.** | The LLM only returns a JSON action naming a whitelisted tool. Read-only tools run after a permission check; mutating tools are never executed inline — they create a `pending_action` row and the UI shows a 2-step confirmation card (`POST /api/chat/confirm` by the same user, 10-minute TTL, permission re-checked). Every mutation writes `chat_audit`. The agent has **no direct repo/DB access**: `org_id`/`user_id` always come from the session, and the LLM is only reachable through the server (`POST /api/fixer/llm` for the fixer, `callLlm` for chat) with a scoped `X-Fixer-Token`. |
 | B | **A bug report is fixed by an internal AI fixer in CI.** | Bug → ticket created with status `antri` → Worker sends a GitHub `repository_dispatch` (`ai-fixer`) → GitHub Actions checks out the repo, asks the LLM (via the Worker proxy) for JSON actions (`read`/`edit`/`write`/`reply`/`done`), applies edits under path guardrails, runs check + tests after every change, commits to `ai-fixer/ticket-<id>-<ts>` branch, deploys **only if tests pass**, fast-forwards `main`, and reports to `/api/fixer/result`. After `N` failed attempts (default 3) the ticket becomes `eskalasi` and admins are emailed. |
 | C | **A feature request needs admin approval.** | Feature → `menunggu_approval` until an admin approves (`POST /api/platform/tickets/:id/approve`) or rejects (`/reject`). If the reporter's email is an active platform admin, the request is **auto-approved** and dispatched immediately like a bug. |
-| D | **Admin area controls everything.** | Admin console tab with AI fixer on/off, GitHub repo & branch, `max_steps`, `max_attempts` before escalation, notify-email on/off, LLM provider (Workers AI or OpenAI-compatible base URL/model/API key), "Test connection", fixer-token status (set / not set), plus a ticket list with approve/reject/dispatch. Settings are stored in `platform_settings`. |
+| D | **Admin area controls everything.** | Admin console tab with AI fixer on/off, GitHub repo & branch, `max_steps`, `max_attempts` before escalation, notify-email on/off, LLM provider (Workers AI or OpenAI-compatible base URL/model/API key), **reasoning level** (`low`/`medium`/`high`/`max` → provider `reasoning_effort`), "Test connection", fixer-token status (set / not set), plus a ticket list with approve/reject/dispatch. Settings are stored in `platform_settings`. |
+| E | **Developer view gives platform admins a control room.** | Tabs: **AI & Fixer** (settings), **Chat** (developer assistant that answers app/repo/ticket questions and proposes fix/feature jobs dispatched to the AI fixer), **Logs** (audit, emails, ticket messages, chat audit, GitHub Actions runs), **Credentials** (masked inventory + audited reveal of allow-listed secrets). |
 
 ---
 
@@ -40,6 +41,7 @@ It gives a product four guarantees:
 │  llm.js          ── provider config + extractContent + SSRF-safe outbound URL      │
 │  ticketEmail.js  ── Resend outbound log + reply-by-email ingest (postal-mime)      │
 │  ai-settings-routes.js ── GET/PUT /api/platform/settings/ai, test connection       │
+│  developer-routes.js   ── /api/platform/developer/{chat,jobs,logs,credentials}     │
 │  admin panel     ── ai-settings.js (AI fixer + ticket list)                        │
 └───────────────┬──────────────────────────────────────────────┬─────────────────────┘
                 │ repository_dispatch (GITHUB_TOKEN)            │ POST /api/fixer/llm (X-Fixer-Token)
@@ -77,6 +79,70 @@ feature ──► menunggu_approval ──(admin approve)──► antri        
 
 ---
 
+## Developer view (platform admin console)
+
+`templates/worker/developer-routes.js` (mounted at `/api/platform/developer`,
+behind `requirePlatformAdmin`) backs a Developer view with four tabs:
+
+- **AI & Fixer** — the same settings as `ai-settings-routes.js` (including the
+  reasoning-level selector).
+- **Chat** — developer assistant (`GET /chat`, `POST /chat/message`,
+  `POST /chat/reset`). It sees the fixer repo/branch, the 10 latest tickets and
+  5 latest audit rows, and answers with strict JSON
+  `{"reply": "...", "action": null}` or an action
+  `{"kind": "fix"|"feature", "instruction": "...", "summary": "..."}`. Actions
+  are only proposed for explicit code-change requests; informational questions
+  return `action: null`. Daily cap: 40 user messages per admin per day; history
+  window: 20 messages.
+- **Jobs** — `POST /jobs` turns a confirmed chat action into a ticket and
+  dispatches the AI fixer. It is **deduped for 15 minutes**: if the normalized
+  first 80 characters match or the word-set Jaccard similarity is ≥ 0.8 against
+  a recent ticket description, it returns `{ok:true, duplicate:true,
+  ticket_id}` instead of creating a second ticket. Audit action:
+  `dev_job_created`.
+- **Logs** — `GET /logs/audit`, `/logs/emails`, `/logs/tickets`, `/logs/chat`
+  (includes ticket errors), `/logs/fixer` (GitHub Actions runs for
+  `ai-fixer.yml`) and `/logs/fixer/:runId` (job steps). GitHub calls need
+  `GITHUB_TOKEN`; missing token/repo returns a warning instead of an error.
+- **Credentials** — `GET /credentials` lists an allow-listed inventory of
+  Worker env vars/secrets and D1 settings with masked values
+  (`Cache-Control: no-store`). `POST /credentials/reveal` returns the plaintext
+  value for an allow-listed id only, is POST-only, no-store, and audits only
+  `{id, name}` — never the value. Info-only entries are never revealable.
+
+Table: `migrations/0002_developer_view.sql` (`dev_chat_messages` + log lookup
+indexes).
+
+---
+
+## Hardening guards
+
+- **Reasoning-content fallback** (`llm.js`): `extractContent` accepts
+  `message.content`, then `message.reasoning_content`, then `message.reasoning`,
+  strips `thinking` tags, then falls back to `choice.text`. If content is empty
+  with `finish_reason=length`/null/empty, the request is retried once with a
+  higher `max_tokens` (up to 16384). On HTTP 400 the request is retried first
+  without `reasoning_effort`, then without `response_format`. Reasoning level
+  `max` maps to provider `high`. The SSRF guard is unchanged.
+- **Proportional no-edit guard** (`fixer-runner-policy.mjs`):
+  `maxStepsWithoutEdit(maxSteps) = max(12, floor(maxSteps * 0.75))`. Malformed
+  JSON replies are retried up to `MAX_INVALID_JSON_RETRIES = 2` times without
+  counting toward the no-edit guard. The prompt tells the model to edit as soon
+  as it has read the relevant file.
+- **Stale-attempt ignore** (`fixer-routes.js`): the runner sends `attempt` in
+  `/progress` and `/result`. If `attempt < ticket.fix_attempts`, both endpoints
+  return HTTP 409 `{ok:false, stale:true}` and never reset a ticket that is
+  already `menunggu_verifikasi` or `selesai`. Omitting `attempt` keeps the old
+  behavior (backward compatible).
+- **Duplicate / manual dispatch guard** (`fixer-dispatch.js`): manual dispatch
+  is rejected with 409 when the ticket is `diproses`, `menunggu_verifikasi`, or
+  `selesai` unless `force` is passed. Status is set to `diproses` synchronously
+  and reverted to `antri` if the dispatch call fails. `dispatchFixer` also skips
+  already-deployed/closed tickets unless forced.
+- **Dev chat dedupe** (`developer-routes.js`): see Jobs above.
+
+---
+
 ## Install checklist (another project)
 
 Copy the templates into your repo and adapt imports to your layout.
@@ -96,12 +162,13 @@ Copy the templates into your repo and adapt imports to your layout.
    - `GITHUB_TOKEN` — fine-grained PAT with `Contents: read/write` + `Actions: read` on the repo (used for `repository_dispatch`).
    - `GITHUB_REPO` — `owner/repo`.
    - `RESEND_API_KEY` (optional) — ticket status emails.
-4. **Apply the D1 migration** `templates/worker/migrations/0001_tickets.sql`
-   (edit the placeholder admin email first) and insert your own admin row into `platform_admins`.
+4. **Apply the D1 migrations** `templates/worker/migrations/0001_tickets.sql`
+   and `0002_developer_view.sql` (edit the placeholder admin email first) and
+   insert your own admin row into `platform_admins`.
 5. **Add the Worker modules** (adapt import paths):
    - `llm.js`, `fixer-routes.js` (mount at `/api/fixer`), `tickets.js`,
      `fixer-dispatch.js`, `ticketEmail.js`, `chat-routes.js` (mount at `/api/chat`),
-     `ai-settings-routes.js` (mount at `/api/platform`).
+     `ai-settings-routes.js`, `developer-routes.js` (mount at `/api/platform`).
    - Wire `email()` in your Worker entry to `resolveTicketRecipient` + `handleTicketEmail`.
 6. **Add the frontend widget** `templates/frontend/asisten-chat.js`, call
    `initAsistenChat({ role, nama, email })` after login, and add the
@@ -134,7 +201,10 @@ Copy the templates into your repo and adapt imports to your layout.
 | Fixer edits outside allowed folders / touches secrets | `validatePath` enforces an allowlist (`src/`, `public/`, `test/`, `migrations/` by default), blocks `.env*`, `.dev.vars*`, `.gitignore`, `.github/`, `scripts/`, `package*.json`, symlinks, path traversal, and the runner itself. |
 | Fixer silently rewrites big files | `edit` requires `old_string` to match exactly once; whole-file `write` is rejected for existing files > 8KB and capped at 300KB / 15 files per run. |
 | Fixer ships broken code | Check + test run after every change; deploy only happens after a green run; a bump-only or no-op diff is rejected (`isSubstantiveDiff`); a failed cache bump is rolled back. |
-| Infinite/looping LLM | `max_steps` clamp (≤60), max 12 steps without an edit, repeated-read detection + nudge, then fail. |
+| Infinite/looping LLM | `max_steps` clamp (≤60), proportional no-edit guard (`max(12, floor(max_steps*0.75))`), invalid-JSON replies retried up to 2 times without counting toward the guard, repeated-read detection + nudge, then fail. |
+| Stale fixer run overwrites a newer attempt | `/progress` and `/result` carry `attempt`; an attempt lower than `fix_attempts` gets 409 `{stale:true}` and cannot reset a `menunggu_verifikasi`/`selesai` ticket. |
+| Double-click / duplicate dispatch | Manual dispatch is 409-guarded for `diproses`/`menunggu_verifikasi`/`selesai` unless forced; Developer jobs dedupe similar instructions within 15 minutes. |
+| Developer credentials leak | `/credentials` returns masked values only; reveal is POST-only, no-store, allow-listed and audit-logged without the value. |
 | Fixer retries forever | `MAX_FIX_ATTEMPTS = 3`; then status `eskalasi` + email to all active platform admins; repeated callbacks are ignored once escalated. |
 | Email reply spoofing | Inbound replies are only accepted from the ticket reporter or an active platform admin; deduped by Message-ID; quoted history stripped. |
 | Runaway email | Outbound log in `ticket_emails`; all email helpers are best-effort and never throw. |
@@ -163,9 +233,11 @@ templates/
     fixer-dispatch.js                      ← GitHub repository_dispatch
     ticketEmail.js                         ← outbound email log + reply ingest
     chat-routes.js                         ← /api/chat/* (whitelist, confirm, audit)
-    ai-settings-routes.js                  ← /api/platform/settings/ai
+    ai-settings-routes.js                  ← /api/platform/settings/ai (+ reasoning level)
+    developer-routes.js                    ← /api/platform/developer/{chat,jobs,logs,credentials}
     migrations/0001_tickets.sql            ← tickets, messages, attachments, emails,
                                              chat_*, platform_settings, platform_admins
+    migrations/0002_developer_view.sql     ← dev_chat_messages + log lookup indexes
   admin/
     ai-settings.js                         ← admin panel module (settings + ticket list)
     ai-settings.html                       ← standalone demo shell
@@ -185,7 +257,7 @@ templates/
 | Deploy command | `deploy_cmd` (e.g. `npx wrangler deploy`), `migrate_cmd` | Only runs after a green test gate; `migrate_cmd` only when `migrations/` changed. |
 | Cache bump | `cache_bump_cmd` (custom command) or built-in `fixer-cache-bump.mjs` with `cache_public_dir`, `cache_sw_file`, `cache_prefix`, `cache_module_dir`, `cache_entry_prefix` | Leave `cache_bump_cmd` empty and use the built-in helper only if you follow the `CACHE_VERSION` + `?v=NN` + `SHELL_FILES` convention. Otherwise set `cache_bump_cmd` to your own script or leave it empty. |
 | Allowed folders | `allowed_paths`, `protected_paths`, `allow_workflow_edits`, `allow_migrations_for_bugs` | Guardrails for LLM writes. |
-| LLM provider | Admin panel → AI Settings (stored in `platform_settings`) or `examples/llm-config.md` | Workers AI (`env.AI`) or OpenAI-compatible (`base_url` https + `model` + `api_key`). `llm_max_steps` caps the LLM loop. |
+| LLM provider | Admin panel → AI Settings (stored in `platform_settings`) or `examples/llm-config.md` | Workers AI (`env.AI`) or OpenAI-compatible (`base_url` https + `model` + `api_key`). `llm_max_steps` caps the LLM loop; `llm_reasoning_level` (`low`/`medium`/`high`/`max`) sets provider `reasoning_effort`. |
 | Max attempts before escalation | `ai_max_attempts` setting, or `MAX_FIX_ATTEMPTS` in `tickets.js` | Default 3. |
 | App identity in prompt | `app_name`, `app_stack` in config | Shown to the LLM. |
 

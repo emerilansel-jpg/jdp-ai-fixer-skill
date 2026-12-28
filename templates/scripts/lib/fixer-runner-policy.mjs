@@ -5,8 +5,10 @@
 
 export const DEFAULT_MAX_STEPS = 40;
 export const MAX_DEFAULT_STEPS = 60;
-// Fail fast when the LLM keeps reading without ever editing.
+// Fail fast when the LLM keeps reading without ever editing. The limit scales
+// with the configured max_steps (at least 12, up to 75% of max_steps).
 export const MAX_STEPS_WITHOUT_EDIT = 12;
+export const MAX_INVALID_JSON_RETRIES = 2;
 export const MAX_REPEAT_READ_NUDGES = 3;
 
 // Context budget. Model context windows differ widely (llama-3.3 is 24k,
@@ -69,6 +71,16 @@ export function clampMaxSteps(value) {
   const parsed = Number.parseInt(value ?? '', 10);
   if (!Number.isInteger(parsed) || parsed <= 0) return DEFAULT_MAX_STEPS;
   return Math.min(parsed, MAX_DEFAULT_STEPS);
+}
+
+/**
+ * Proportional no-edit guard: max(12, floor(maxSteps * 0.75)). A larger step
+ * budget gives the model more room to explore before it must edit.
+ */
+export function maxStepsWithoutEdit(maxSteps) {
+  const steps = Number.parseInt(maxSteps ?? '', 10);
+  const base = Number.isInteger(steps) && steps > 0 ? steps : DEFAULT_MAX_STEPS;
+  return Math.max(MAX_STEPS_WITHOUT_EDIT, Math.floor(base * 0.75));
 }
 
 /** Stable signature for a read request (used to detect repeated reads). */

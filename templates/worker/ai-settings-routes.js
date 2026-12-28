@@ -16,6 +16,7 @@
 //   llm_model         model id
 //   llm_api_key       provider key       (write-only: never returned to clients)
 //   llm_max_steps     '40'               max LLM turns per fixer run
+//   llm_reasoning_level 'medium'         'low' | 'medium' | 'high' | 'max' (max -> provider 'high')
 //
 // The fixer token status is read from the Worker secret env.FIXER_TOKEN and is
 // reported as a boolean only (set / not set).
@@ -28,7 +29,13 @@
 import { Hono } from 'hono';
 
 import { all, run } from './db.js';
-import { assertSafeOutboundUrl, callLlm, getLlmConfig } from './llm.js';
+import {
+  assertSafeOutboundUrl,
+  callLlm,
+  getLlmConfig,
+  REASONING_LEVELS,
+  validateReasoningLevel,
+} from './llm.js';
 import { readJson, ValidationError } from './validate.js';
 
 export const aiSettingsRouter = new Hono();
@@ -95,6 +102,8 @@ async function publicAiSettings(env) {
     llm_api_key_set: Boolean(llm.api_key),
     llm_api_key_masked: maskApiKey(llm.api_key),
     llm_max_steps: llm.max_steps,
+    llm_reasoning_level: llm.reasoning_level,
+    llm_reasoning_levels: [...REASONING_LEVELS],
     // Secret status only — the value itself is never exposed.
     fixer_token_set: Boolean(env.FIXER_TOKEN),
     github_token_set: Boolean(env.GITHUB_TOKEN),
@@ -140,6 +149,12 @@ aiSettingsRouter.put('/settings/ai', async (c) => {
       throw new ValidationError('ai_max_attempts harus berupa angka 1–10.');
     }
     await upsertSetting(db, 'ai_max_attempts', String(parsed), admin.email, now);
+  }
+
+  // --- LLM reasoning level (accepted with or without a provider update) ---
+  if (body.llm_reasoning_level !== undefined && body.llm_reasoning_level !== null && body.llm_reasoning_level !== '') {
+    const level = validateReasoningLevel(body.llm_reasoning_level);
+    await upsertSetting(db, 'llm_reasoning_level', level, admin.email, now);
   }
 
   // --- LLM provider ---

@@ -11,6 +11,76 @@ import { all, first, nowIso, run } from './db.js';
 
 const GITHUB_API = 'https://api.github.com';
 
+// Manual dispatch is rejected for these statuses unless `force: true` is passed
+// (the ticket is already being worked on, waiting for verification, or done).
+export const MANUAL_DISPATCH_BLOCKED_STATUSES = Object.freeze([
+  'diproses',
+  'menunggu_verifikasi',
+  'selesai',
+]);
+
+export function canManualDispatch(ticket, { force = false } = {}) {
+  if (force) return { ok: true };
+  const status = String(ticket?.status ?? '').trim().toLowerCase();
+  if (MANUAL_DISPATCH_BLOCKED_STATUSES.includes(status)) {
+    return {
+      ok: false,
+      status: 409,
+      error: `Tiket berstatus "${status}" tidak bisa di-dispatch ulang tanpa force.`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Manual admin dispatch: guards the status, marks the ticket `diproses`
+ * synchronously (so concurrent dispatches see it), then triggers the fixer.
+ * If the dispatch fails the ticket is reverted to `antri` and the error is
+ * returned; never throws.
+ *
+ * @returns {Promise<{ok:boolean, status?:number, error?:string, ticket?:object, dispatch?:object, attempt?:number}>}
+ */
+export async function requestManualDispatch(env, ticket, { force = false } = {}) {
+  const db = env?.DB;
+  if (!ticket?.id) return { ok: false, status: 400, error: 'Tiket tidak valid.' };
+
+  const guard = canManualDispatch(ticket, { force });
+  if (!guard.ok) return guard;
+
+  const attempt = Number(ticket.fix_attempts ?? 0) + 1;
+  const now = nowIso();
+  if (db) {
+    await run(
+      db,
+      `UPDATE tickets
+          SET status = ?, fix_attempts = ?, updated_at = ?
+        WHERE id = ?`,
+      'diproses',
+      attempt,
+      now,
+      ticket.id
+    );
+  }
+
+  const dispatch = await dispatchFixer(env, ticket, { attempt, force });
+  if (!dispatch?.ok) {
+    if (db) {
+      await run(
+        db,
+        `UPDATE tickets
+            SET status = ?, fix_attempts = ?, updated_at = ?
+          WHERE id = ?`,
+        'antri',
+        Number(ticket.fix_attempts ?? 0),
+        nowIso(),
+        ticket.id
+      );
+    }
+    return { ok: false, status: 502, error: dispatch?.error || 'Dispatch gagal.', dispatch, attempt };
+  }
+  return { ok: true, dispatch, attempt };
+}
+
 /**
  * Internal label for the runner (prompt heading + commit message). Tickets
  * have no user-facing title, so derive a short one from the first line of the
@@ -30,9 +100,20 @@ function runnerTitle(ticket) {
 /**
  * @returns {Promise<{ok:boolean, skipped?:boolean, error?:string}>}
  */
-export async function dispatchFixer(env, ticket, { attempt = 1 } = {}) {
+export async function dispatchFixer(env, ticket, { attempt = 1, force = false } = {}) {
   const db = env?.DB;
   if (!ticket?.id) return { ok: false, skipped: true, error: 'Tiket tidak valid.' };
+
+  // Do not re-dispatch a ticket that is already deployed or closed (unless
+  // explicitly forced) — avoids duplicate runs racing on the same ticket.
+  if (!force && (ticket.status === 'menunggu_verifikasi' || ticket.status === 'selesai')) {
+    return {
+      ok: false,
+      skipped: true,
+      already_done: true,
+      error: `Tiket sudah berstatus "${ticket.status}" — tidak perlu di-dispatch ulang.`,
+    };
+  }
 
   const token = env?.GITHUB_TOKEN;
   const repo = env?.GITHUB_REPO;

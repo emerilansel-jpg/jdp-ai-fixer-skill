@@ -15,8 +15,13 @@ It bundles four things that work together:
    for JSON edit actions, applies them under strict path guardrails, runs tests,
    commits to a branch, deploys only when tests pass, and reports back.
 4. **Admin console** (`templates/admin/ai-settings.js` + `templates/worker/ai-settings-routes.js`)
-   — settings for the AI fixer and LLM provider, a "test connection" button,
-   token status, and a ticket list with approve/reject/dispatch.
+   — settings for the AI fixer and LLM provider (including reasoning level), a
+   "test connection" button, token status, and a ticket list with
+   approve/reject/dispatch.
+5. **Developer view** (`templates/worker/developer-routes.js` + `migrations/0002_developer_view.sql`)
+   — platform-admin console with **AI & Fixer**, **Chat** (developer assistant
+   that dispatches fix/feature jobs), **Logs** (audit, emails, tickets, chat,
+   GitHub Actions runs) and **Credentials** (masked inventory + audited reveal).
 
 Read [`SKILL.md`](./SKILL.md) for the full skill description, architecture
 diagram, security model and install checklist.
@@ -37,6 +42,7 @@ templates/scripts/lib/fixer-runner-policy.mjs  -> scripts/lib/fixer-runner-polic
 templates/scripts/lib/fixer-cache-bump.mjs     -> scripts/lib/fixer-cache-bump.mjs
 templates/worker/*.js                          -> src/lib/ (or wherever your Worker modules live)
 templates/worker/migrations/0001_tickets.sql   -> migrations/0001_tickets.sql
+templates/worker/migrations/0002_developer_view.sql -> migrations/0002_developer_view.sql
 templates/admin/ai-settings.js                 -> public/platform-ai.js (or your admin console)
 templates/frontend/asisten-chat.js             -> public/modules/asisten-chat.js
 ```
@@ -154,6 +160,28 @@ Edit `check_cmd`, `test_cmd`, `deploy_cmd`, `migrate_cmd` in `fixer.config.json`
 **Do I need the PWA cache bump?**
 Only if your app uses the `CACHE_VERSION` + `?v=NN` + `SHELL_FILES` convention.
 Otherwise leave `cache_bump_cmd` empty and ignore `fixer-cache-bump.mjs`.
+
+**What guards stop the fixer from looping, double-dispatching or overwriting newer runs?**
+- Reasoning models: `extractContent` falls back to `reasoning_content`/`reasoning`,
+  retries with a larger `max_tokens` on empty content, and retries without
+  `reasoning_effort`/`response_format` on HTTP 400.
+- No-edit guard: `maxStepsWithoutEdit(maxSteps) = max(12, floor(maxSteps*0.75))`;
+  malformed JSON is retried up to 2 times without counting toward the guard.
+- Stale attempts: `/progress` and `/result` include `attempt`; an older attempt
+  gets 409 `{stale:true}` and never resets a `menunggu_verifikasi`/`selesai` ticket.
+- Manual dispatch is rejected (409) for `diproses`/`menunggu_verifikasi`/`selesai`
+  unless `force`; status is set to `diproses` synchronously and reverted to
+  `antri` if dispatch fails.
+- Developer chat jobs dedupe similar instructions within 15 minutes (first-80-char
+  match or Jaccard ≥ 0.8) and return the existing ticket instead of a duplicate.
+
+**What is the Developer view?**
+`templates/worker/developer-routes.js` mounts `/api/platform/developer` behind
+`requirePlatformAdmin`: **Chat** (assistant that answers questions and proposes
+fix/feature jobs; explicit requests only), **Jobs** (creates a ticket and
+dispatches the fixer, deduped), **Logs** (audit, emails, ticket messages, chat
+audit, GitHub Actions runs/steps) and **Credentials** (masked inventory; reveal
+is POST-only, no-store, allow-listed and audit-logged without the value).
 
 ## Security notes
 
